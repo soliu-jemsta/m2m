@@ -117,7 +117,7 @@ function whenLayoutLoaded() {
   $spcontext.loadSPDependencies(function () {
     // console.log("SP dependencies started");
     var dependenciesCount = 0;
-    var expectedDepenciesCount = 8;
+    var expectedDepenciesCount = 9;
     // speedctxRoot = new Speed();
     globalDefinitions = new GlobalDefinitionsManager();
 
@@ -319,6 +319,56 @@ function whenLayoutLoaded() {
 
             checkAppDependency();
           }
+        );
+
+        var propertyColumn = [
+            "Title",
+            "Alias",
+            "TobLink"
+        ];
+
+        MainApplication.tob = [];
+        MainApplication.tobDetails = {};
+
+        $spcontext.getListToItems(
+            "TOB",
+            [
+                {
+                    orderby: "Title",
+                    ascending: "FALSE",
+                },
+            ],
+            {
+                ignoreThreshold: false,
+                data: propertyColumn,
+                merge: false,
+            },
+            false,
+            function (item) {
+
+                const tobItem = {
+                    Title: item.Title || "",
+                    Alias: item.Alias || "",
+                    TobLink: item.TobLink || "",
+                };
+
+                // Group items by Title
+                if (tobItem.Title) {
+                    if (!MainApplication.tobDetails[tobItem.Title]) {
+                        MainApplication.tobDetails[tobItem.Title] = [];
+                    }
+
+                    MainApplication.tobDetails[tobItem.Title].push(tobItem);
+                }
+
+                return tobItem;
+            },
+            function (items) {
+
+                MainApplication.tob = items || [];
+
+                checkAppDependency();
+            }
         );
       },
     );
