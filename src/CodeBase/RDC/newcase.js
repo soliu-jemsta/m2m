@@ -50,6 +50,8 @@ function whenNewCaseLoaded() {
   populateAdviserSelect();
   populateMortgageAdminSelect();
   bindCategoryTypeCascade();
+  bindTobSelectChange();
+  populateTobSelect("");
   initDocumentChecklist();
   refreshClientSelectionStatus();
 
@@ -792,7 +794,7 @@ function populateAdviserSelect() {
 function populateMortgageAdminSelect() {
   var sel = document.getElementById("case_mortgageAdmin");
   if (!sel) return;
-  var list = (MainApplication.mortgageAdminList || []).slice().sort(function (a, b) {
+  var list = (MainApplication.advisersList || []).slice().sort(function (a, b) {
     return String(a.Title || "").localeCompare(String(b.Title || ""));
   });
   sel.innerHTML = '<option value="">Select mortgage admin…</option>';
@@ -840,9 +842,9 @@ var CONTACT_METHOD_PHRASES = {
   text: "text message exchange",
   whatsapp: "WhatsApp conversation",
   email: "email correspondence",
-  meeting: "meeting",
+  meeting: "meeting with us",
   video: "video call",
-  other: "recent contact",
+  other: "recent contact with us",
 };
 
 var CONTACT_METHOD_LABELS = {
@@ -1000,7 +1002,9 @@ function loadCaseTypeLinks(done) {
     "<View><Query><OrderBy><FieldRef Name='Title'/></OrderBy></Query></View>";
 
   if (!$spcontext || typeof $spcontext.getItem !== "function") {
-    console.warn("[NewCase] Cannot load case type links — $spcontext.getItem missing");
+    console.warn(
+      "[NewCase] Cannot load case type links — $spcontext.getItem missing"
+    );
     done();
     return;
   }
@@ -1025,13 +1029,15 @@ function loadCaseTypeLinks(done) {
             }
           }
           // Title or CaseType should match the Type dropdown value exactly
-          var typeKey = f("Title") || "";
+          var typeKey = f("CaseType") || f("Title") || "";
           typeKey = String(typeKey).trim();
           if (!typeKey) continue;
           CASE_TYPE_LINKS[typeKey] = {
-            factFind: String(f("FactFindLink") || "").trim(),
+            factFind: String(f("FactFindLink") || f("FactFindUrl") || "").trim(),
             terms: String(
               f("TermsOfBusinessLink") ||
+                f("TermsLink") ||
+                f("TermsOfBusinessUrl") ||
                 ""
             ).trim(),
           };
@@ -1051,10 +1057,235 @@ function loadCaseTypeLinks(done) {
       var msg =
         (args && args.get_message && args.get_message()) ||
         "Could not load CaseTypeLinks";
-      console.warn("[NewCase] CaseTypeLinks list error:", msg, "list=", listName);
+      console.warn(
+        "[NewCase] CaseTypeLinks list error:",
+        msg,
+        "list=",
+        listName
+      );
       done();
     }
   );
+}
+
+/**
+ * TermsOfBusinessLink on CaseTypeLinks is one or more TOB group keys:
+ *   RES | PT | P4L | GI | BTL
+ * Multiple groups: "RES;BTL" or "RES,BTL" (semicolon or comma).
+ * Indexes MainApplication.tobDetails[key] for each key and merges options.
+ */
+var TOB_GROUP_KEYS = ["RES", "PT", "P4L", "GI", "BTL"];
+
+function normalizeTobGroupKey(raw) {
+  if (!raw) return "";
+  var t = String(raw).trim().toUpperCase();
+  if (t === "P4L") return "P4L";
+  for (var i = 0; i < TOB_GROUP_KEYS.length; i++) {
+    if (TOB_GROUP_KEYS[i].toUpperCase() === t) return TOB_GROUP_KEYS[i];
+  }
+  return "";
+}
+
+function getTobGroupKeys(caseType) {
+  var rec = getCaseTypeLinkRecord(caseType);
+  var raw = (rec.terms || "").trim();
+  if (!raw) return [];
+
+  // Legacy full URL — no group keys
+  if (/^https?:\/\//i.test(raw)) return [];
+
+  var parts = raw.split(/[;,|\/]+/);
+  var out = [];
+  var seen = {};
+  parts.forEach(function (p) {
+    var k = normalizeTobGroupKey(p);
+    if (k && !seen[k]) {
+      seen[k] = true;
+      out.push(k);
+    }
+  });
+  return out;
+}
+
+/** @deprecated use getTobGroupKeys — kept for any single-key call sites */
+function getTobGroupKey(caseType) {
+  var keys = getTobGroupKeys(caseType);
+  return keys.length ? keys[0] : "";
+}
+
+function getTobOptionsForGroups(groupKeys) {
+  var details =
+    (typeof MainApplication !== "undefined" && MainApplication.tobDetails) ||
+    {};
+  var merged = [];
+  var seenAlias = {};
+
+  (groupKeys || []).forEach(function (groupKey) {
+    var arr = details[groupKey];
+    if (!Array.isArray(arr)) {
+      var keys = Object.keys(details);
+      for (var i = 0; i < keys.length; i++) {
+        if (String(keys[i]).toUpperCase() === String(groupKey).toUpperCase()) {
+          arr = details[keys[i]];
+          break;
+        }
+      }
+    }
+    if (!Array.isArray(arr)) return;
+    arr.forEach(function (item) {
+      if (!item) return;
+      var alias = item.Alias || item.TobLink || item.Title || "";
+      var dedupe = String(groupKey) + "::" + String(alias);
+      if (seenAlias[dedupe]) return;
+      seenAlias[dedupe] = true;
+      merged.push({
+        Title: item.Title || groupKey,
+        Alias: item.Alias || "",
+        TobLink: item.TobLink || item.TOBLink || item.Link || "",
+        Group: groupKey,
+      });
+    });
+  });
+
+  return merged;
+}
+
+function getTobOptionsForCaseType(caseType) {
+  return getTobOptionsForGroups(getTobGroupKeys(caseType));
+}
+
+function getSelectedTob() {
+  var sel = document.getElementById("case_tobSelect");
+  if (!sel || !sel.value) return null;
+  try {
+    return JSON.parse(sel.value);
+  } catch (e) {
+    return { TobLink: sel.value, Alias: sel.value, Title: "" };
+  }
+}
+
+/**
+ * Populate the main-form TOB select (#case_tobSelect).
+ * Supports multiple TOB groups for one case type (e.g. RES + BTL).
+ */
+function populateTobSelect(caseType) {
+  var sel = document.getElementById("case_tobSelect");
+  if (!sel) return;
+
+  var prev = sel.value;
+  var groupKeys = getTobGroupKeys(caseType);
+  var options = getTobOptionsForGroups(groupKeys);
+
+  sel.innerHTML = "";
+  var placeholder = document.createElement("option");
+  placeholder.value = "";
+
+  if (!caseType) {
+    placeholder.textContent = "Select a case type first…";
+    sel.appendChild(placeholder);
+    sel.disabled = true;
+    return;
+  }
+
+  if (!groupKeys.length) {
+    // Legacy URL stored on CaseTypeLinks
+    var rec = getCaseTypeLinkRecord(caseType);
+    var raw = (rec.terms || "").trim();
+    if (raw && /^https?:\/\//i.test(raw)) {
+      placeholder.textContent = "Default TOB (from case type link)";
+      sel.appendChild(placeholder);
+      var opt = document.createElement("option");
+      opt.value = JSON.stringify({
+        Title: "",
+        Alias: "",
+        TobLink: raw,
+        Group: "",
+      });
+      opt.textContent = "Linked Terms of Business";
+      opt.selected = true;
+      sel.appendChild(opt);
+      sel.disabled = false;
+      return;
+    }
+    placeholder.textContent = "No TOB group configured for this type…";
+    sel.appendChild(placeholder);
+    sel.disabled = true;
+    return;
+  }
+
+  if (!options.length) {
+    placeholder.textContent =
+      "No TOB options loaded for " + groupKeys.join(" + ") + "…";
+    sel.appendChild(placeholder);
+    sel.disabled = true;
+    return;
+  }
+
+  placeholder.textContent = "Select Terms of Business…";
+  sel.appendChild(placeholder);
+  sel.disabled = false;
+
+  // Group options visually when more than one TOB category applies
+  if (groupKeys.length > 1) {
+    groupKeys.forEach(function (gk) {
+      var og = document.createElement("optgroup");
+      og.label = gk;
+      options
+        .filter(function (item) {
+          return item.Group === gk;
+        })
+        .forEach(function (item) {
+          var opt = document.createElement("option");
+          var payload = {
+            Title: item.Title || "",
+            Alias: item.Alias || "",
+            TobLink: item.TobLink || "",
+            Group: item.Group || gk,
+          };
+          opt.value = JSON.stringify(payload);
+          opt.textContent = payload.Alias || payload.Title || "TOB";
+          if (prev && prev === opt.value) opt.selected = true;
+          og.appendChild(opt);
+        });
+      if (og.childNodes.length) sel.appendChild(og);
+    });
+  } else {
+    options.forEach(function (item) {
+      var opt = document.createElement("option");
+      var payload = {
+        Title: item.Title || "",
+        Alias: item.Alias || "",
+        TobLink: item.TobLink || "",
+        Group: item.Group || "",
+      };
+      opt.value = JSON.stringify(payload);
+      opt.textContent = payload.Alias || payload.Title || "TOB";
+      if (prev && prev === opt.value) opt.selected = true;
+      sel.appendChild(opt);
+    });
+  }
+
+  // Clear previous error
+  var err = document.querySelector('[data-error-for="case_tobSelect"]');
+  if (err) err.textContent = "";
+}
+
+function bindTobSelectChange() {
+  var sel = document.getElementById("case_tobSelect");
+  if (!sel || sel._tobBound) return;
+  sel._tobBound = true;
+  sel.addEventListener("change", function () {
+    var err = document.querySelector('[data-error-for="case_tobSelect"]');
+    if (err) err.textContent = "";
+    var box = document.getElementById("docChecklistPreview");
+    if (box && box.classList.contains("open")) {
+      box.innerHTML = buildRequiredDocumentsText();
+    }
+    var termsPrev = document.getElementById("termsDocsPreview");
+    if (termsPrev) {
+      termsPrev.innerHTML = buildTermsDocsHtml(resolveCurrentCaseType());
+    }
+  });
 }
 
 function buildCreditReportDocsHtml() {
@@ -1082,9 +1313,23 @@ function buildFactFindDocsHtml(caseType) {
 }
 
 function buildTermsDocsHtml(caseType) {
-  var rec = getCaseTypeLinkRecord(caseType);
-  var termsUrl = rec.terms || "";
   var privacyUrl = cfgSetting("PRIVACYNOTICELINK", "");
+  var selected = getSelectedTob();
+  var termsUrl = (selected && selected.TobLink) || "";
+
+  if (!termsUrl) {
+    var opts = getTobOptionsForCaseType(caseType);
+    if (opts.length === 1) {
+      termsUrl = opts[0].TobLink || "";
+    }
+  }
+
+  if (!termsUrl) {
+    var rec = getCaseTypeLinkRecord(caseType);
+    var raw = (rec.terms || "").trim();
+    if (raw && /^https?:\/\//i.test(raw)) termsUrl = raw;
+  }
+
   return (
     "Please review the following documents:" +
     "<br/><br/>" +
@@ -1108,6 +1353,9 @@ function initDocumentChecklist() {
   var root = document.getElementById("docChecklistRoot");
   if (!root) return;
   loadCaseTypeLinks(function () {
+    // Refresh TOB options once CaseTypeLinks are available
+    var typ = document.getElementById("case_type");
+    if (typ && typ.value) populateTobSelect(typ.value);
     renderDocumentChecklist();
   });
   var previewBtn = document.getElementById("docChecklistPreviewBtn");
@@ -1480,14 +1728,14 @@ function buildRequiredDocumentsText() {
     })
     .join("");
 
-var html =
+  var html =
     '<div style="margin:0;padding:0;background:#f1f5f9;font-family:Segoe UI,Roboto,Helvetica,Arial,sans-serif;">' +
     '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f1f5f9;padding:24px 12px;">' +
     "<tr><td align=\"center\">" +
     '<table role="presentation" width="600" cellpadding="0" cellspacing="0" style="max-width:600px;width:100%;background:#ffffff;border-radius:14px;overflow:hidden;box-shadow:0 4px 24px rgba(15,23,42,0.08);">' +
     // header
     '<tr><td style="background:linear-gradient(135deg,#1e3a8a,#2563eb);padding:28px 28px 24px;">' +
-    '<div style="font-size:11px;letter-spacing:0.08em;text-transform:uppercase;color:#bfdbfe;font-weight:600;margin-bottom:8px;">Mortgage2Match</div>' +
+    '<div style="font-size:11px;letter-spacing:0.08em;text-transform:uppercase;color:#bfdbfe;font-weight:600;margin-bottom:8px;">Mortgage 2 Match</div>' +
     '<div style="font-size:22px;font-weight:700;color:#ffffff;line-height:1.3;">Documents required for your application</div>' +
     "</td></tr>" +
     // intro
@@ -1497,6 +1745,7 @@ var html =
     "<p style=\"margin:0 0 14px 0;\">Following your <strong>" +
     contactPhrase +
     "</strong> with us, kindly provide the following documents to enable us to proceed with your application.</p>" +
+    "<p style=\"margin:0 0 8px 0;color:#475569;font-size:14px;\">Please send clear copies to <a href=\"mailto:admin@mortgage2match.com\" style=\"color:#2563eb;font-weight:600;\">admin@mortgage2match.com</a>.</p>" +
     "</td></tr>" +
     // sections
     '<tr><td style="padding:12px 28px 8px;">' +
@@ -1524,9 +1773,9 @@ var html =
   return html;
 }
 
-
 function collectRequiredDocumentsPayload() {
   var contactMethod = getSelectedContactMethod();
+  var tob = getSelectedTob() || {};
   return {
     contactMethod: contactMethod,
     contactPhrase: CONTACT_METHOD_PHRASES[contactMethod] || CONTACT_METHOD_PHRASES.other,
@@ -1539,6 +1788,9 @@ function collectRequiredDocumentsPayload() {
     includeCreditReport: !!DOC_CHECKLIST_STATE.includeCreditReport,
     includeFactFind: !!DOC_CHECKLIST_STATE.includeFactFind,
     includeTerms: !!DOC_CHECKLIST_STATE.includeTerms,
+    tobAlias: tob.Alias || "",
+    tobTitle: tob.Title || "",
+    tobLink: tob.TobLink || "",
     emailText: buildRequiredDocumentsText(),
   };
 }
@@ -1557,7 +1809,6 @@ var TYPES_BY_CATEGORY = {
     { value: "Bridging", text: "Bridging" },
     { value: "Second Charge", text: "Second Charge" },
     { value: "Right to Buy", text: "Right to Buy" },
-    { value: "Buy-to-Let International / Expat", text: "Buy-to-Let International / Expat" },
   ],
   P4L: [
     { value: "Business Protection", text: "Business Protection" },
@@ -1613,6 +1864,7 @@ function bindCategoryTypeCascade() {
     AppRequest.applicationType = val;
     AppRequest.caseSubType = null;
     updateTypeDetailPanel(val, null);
+    populateTobSelect("");
   });
 
   typ.addEventListener("change", function () {
@@ -1620,6 +1872,7 @@ function bindCategoryTypeCascade() {
     if (terr) terr.textContent = "";
     AppRequest.caseSubType = typ.value || null;
     updateTypeDetailPanel(AppRequest.applicationType, AppRequest.caseSubType);
+    populateTobSelect(typ.value || "");
     // Refresh checklist copy so Fact Find / Terms links match the selected type
     if (typ.value) renderDocumentChecklist();
   });
@@ -1781,6 +2034,28 @@ MainApplication.NewCaseComponent.saveDataToList = function () {
     globalDefinitions.HandlerError("Please select a type.", false);
     globalDefinitions.onActionFailed();
     return;
+  }
+
+  // Require a TOB version when the checklist includes Terms and options exist
+  if (DOC_CHECKLIST_STATE.includeTerms) {
+    var tobOpts = getTobOptionsForCaseType(subType);
+    var tobSel = getSelectedTob();
+    if (tobOpts.length && (!tobSel || !tobSel.TobLink)) {
+      var tobErr = document.querySelector('[data-error-for="case_tobSelect"]');
+      if (tobErr) tobErr.textContent = "Please select a Terms of Business version";
+      globalDefinitions.HandlerError(
+        "Please select a Terms of Business version.",
+        false
+      );
+      globalDefinitions.onActionFailed();
+      var tobEl = document.getElementById("case_tobSelect");
+      if (tobEl) {
+        var acc = document.getElementById("doc_acc_terms");
+        if (acc) acc.classList.add("open");
+        tobEl.focus();
+      }
+      return;
+    }
   }
 
   var clientsPayload = AppRequest.selectedClients.map(function (entry) {
@@ -1997,7 +2272,12 @@ function createSingleCase(appType, ctx, callback) {
       "Credit=" + (ctx.requiredDocuments.includeCreditReport ? "Y" : "N"),
       "FactFind=" + (ctx.requiredDocuments.includeFactFind ? "Y" : "N"),
       "Terms=" + (ctx.requiredDocuments.includeTerms ? "Y" : "N"),
+      "TOB=" + (ctx.requiredDocuments.tobAlias || ""),
     ].join("; ");
+    if (ctx.requiredDocuments.tobAlias)
+      formData.TermsOfBusinessAlias = ctx.requiredDocuments.tobAlias;
+    if (ctx.requiredDocuments.tobLink)
+      formData.TermsOfBusinessLink = ctx.requiredDocuments.tobLink;
   }
 
   if (ctx.subType) {
@@ -2071,6 +2351,10 @@ function createSingleCase(appType, ctx, callback) {
         mirrorData.RequiredDocuments = formData.RequiredDocuments;
       if (formData.RequiredDocumentsSummary)
         mirrorData.RequiredDocumentsSummary = formData.RequiredDocumentsSummary;
+      if (formData.TermsOfBusinessAlias)
+        mirrorData.TermsOfBusinessAlias = formData.TermsOfBusinessAlias;
+      if (formData.TermsOfBusinessLink)
+        mirrorData.TermsOfBusinessLink = formData.TermsOfBusinessLink;
 
       console.log("[NewCase] Creating CASESLIST mirror", {
         listName: casesListName,

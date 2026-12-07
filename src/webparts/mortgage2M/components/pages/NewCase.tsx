@@ -167,6 +167,22 @@ export default class NewCase extends React.Component<{}, {}> {
                   <span className="field-error" data-error-for="case_type" />
                 </div>
               </div>
+
+              <div className="form-row" id="tobSelectRow">
+                <div className="form-group">
+                  <label htmlFor="case_tobSelect">
+                    Terms of Business <span className="req">*</span>
+                  </label>
+                  <p className="client-type-hint" style={{ marginBottom: 6 }}>
+                    Select the TOB version for this application. Options depend
+                    on the case type (one or more TOB groups may apply).
+                  </p>
+                  <select id="case_tobSelect" disabled>
+                    <option value="">Select a case type first…</option>
+                  </select>
+                  <span className="field-error" data-error-for="case_tobSelect" />
+                </div>
+              </div>
             </div>
 
             {/* ── Document requirements (all categories, once type selected) ── */}
